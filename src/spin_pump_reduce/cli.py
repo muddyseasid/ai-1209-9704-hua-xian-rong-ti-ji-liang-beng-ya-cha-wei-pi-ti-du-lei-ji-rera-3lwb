@@ -10,6 +10,7 @@ from typing import Sequence
 from spin_pump_reduce.http_api import create_http_server, default_db_path
 from spin_pump_reduce.melt_fuzz_bench.service import MeltFuzzBenchRunner
 from spin_pump_reduce.pump_reconcile_log.service import PumpReconcileService
+from spin_pump_reduce.segment_replay.verification import run_segment_replay_verification
 from spin_pump_reduce.spin_version_store.service import SpinVersionStore
 
 
@@ -48,6 +49,11 @@ def run_fault_replay(seed: int = 42) -> dict[str, object]:
     return {"command": "fault-replay", "summary": summary.to_dict()}
 
 
+def run_segment_replay(seed: int = 42, pumps: int = 1000, segments: int = 20) -> dict[str, object]:
+    report = run_segment_replay_verification(seed=seed, pumps=pumps, segment_count=segments)
+    return {"command": "segment-replay", "report": report.to_dict()}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="spin_pump_reduce",
@@ -67,6 +73,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run 5-way equivalence and fault-replay verification",
     )
     replay_p.add_argument("--seed", type=int, default=42, help="Deterministic PRNG seed")
+
+    segment_p = sub.add_parser(
+        "segment-replay",
+        aliases=["segments", "seg-replay"],
+        help="Verify segmented retransmission parity, alert timing, rollback voiding, and 2x perf",
+    )
+    segment_p.add_argument("--seed", type=int, default=42, help="Deterministic PRNG seed")
+    segment_p.add_argument("--pumps", type=int, default=1000, help="Thousand-level pump roster size")
+    segment_p.add_argument("--segments", type=int, default=20, help="Segment count for the perf continuation")
 
     serve_p = sub.add_parser("serve", help="Start HTTP API server")
     serve_p.add_argument("--host", default="0.0.0.0", help="Bind host")
@@ -89,6 +104,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         output = run_fault_replay(seed=args.seed)
         print(json.dumps(output, ensure_ascii=False, indent=2))
         return 0 if output["summary"]["all_passed"] else 1
+    if args.subcommand in ("segment-replay", "segments", "seg-replay"):
+        output = run_segment_replay(seed=args.seed, pumps=args.pumps, segments=args.segments)
+        print(json.dumps(output, ensure_ascii=False, indent=2))
+        return 0 if output["report"]["all_passed"] else 1
     if args.subcommand == "serve":
         db = args.db_path or default_db_path()
         server, app = create_http_server(host=args.host, port=args.port, db_path=db)

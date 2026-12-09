@@ -17,5 +17,8 @@
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 PYTHONPATH=src python3 -m spin_pump_reduce.cli fault-replay
+PYTHONPATH=src python3 -m spin_pump_reduce.cli segment-replay --pumps 1000 --segments 20
 PYTHONPATH=src python3 -m spin_pump_reduce.cli bench --items 1500 --batch-size 50
 ```
+
+`segment-replay` 输出中六个场景须全部 `passed=true`，且 `perf.within_two_x=true`（`time_ratio`/`memory_ratio` 均不超过 2）；若回滚后仍有旧版分段被接收，检查审计事件 `SEGMENT_SESSION_VOIDED` 与 `SEGMENT_SESSIONS_VOIDED`。

@@ -14,6 +14,13 @@ from spin_pump_reduce.pack_clog_gate.contracts import ClogGateVersionError
 from spin_pump_reduce.pump_decimal_agg.contracts import ReductionVersionConflictError
 from spin_pump_reduce.pump_reconcile_log.contracts import ReconciliationMismatchError
 from spin_pump_reduce.pump_reconcile_log.service import PumpReconcileService
+from spin_pump_reduce.segment_replay.contracts import (
+    SegmentConflictError,
+    SegmentIncompleteError,
+    SegmentReplayError,
+    SegmentSessionNotFoundError,
+    SegmentVersionVoidedError,
+)
 from spin_pump_reduce.spin_version_store.contracts import (
     IdempotencyConflictError,
     OptimisticLockError,
@@ -30,7 +37,17 @@ REGISTERED_ROUTES = (
     {"method": "POST", "path": "/api/v1/spin/batches", "summary": "Ingest, reduce, accumulate, and arbitrate a pump batch"},
     {"method": "POST", "path": "/api/v1/spin/policies/rollback", "summary": "Rollback active rule version and freeze stale batches"},
     {"method": "GET", "path": "/api/v1/spin/audit", "summary": "Fetch recent audit journal events and checkpoints"},
+    {"method": "POST", "path": "/api/v1/spin/box-sessions", "summary": "Open a segmented whole-box retransmission continuation session"},
+    {"method": "GET", "path": "/api/v1/spin/box-sessions", "summary": "List segmented box sessions"},
+    {"method": "GET", "path": "/api/v1/spin/box-sessions/{session_id}", "summary": "Fetch segmented session coverage and status"},
+    {"method": "POST", "path": "/api/v1/spin/box-sessions/{session_id}/segments", "summary": "Submit one fault-prone segment (order/retransmit/empty/ahead safe)"},
+    {"method": "POST", "path": "/api/v1/spin/box-sessions/{session_id}/watermark", "summary": "Advance the ingestion watermark and release ahead readings"},
+    {"method": "POST", "path": "/api/v1/spin/box-sessions/{session_id}/evaluate-alert", "summary": "Decide whether to publish the filter-change alert under current coverage"},
+    {"method": "POST", "path": "/api/v1/spin/box-sessions/{session_id}/complete", "summary": "Settle the segmented box through the whole-box direct path"},
+    {"method": "GET", "path": "/api/v1/spin/box-sessions/{session_id}/alerts", "summary": "List alerts emitted by the publication timing policy"},
 )
+
+_SESSION_PREFIX = "/api/v1/spin/box-sessions"
 
 
 def default_db_path() -> str:
@@ -56,6 +73,11 @@ class SpinHttpApp:
     @property
     def reconcile(self) -> PumpReconcileService:
         return self._reconcile
+
+    @property
+    def segments(self):
+        """Single segmented-session coordinator bound to this app's reconcile service."""
+        return self._reconcile.segment_coordinator()
 
     def close(self) -> None:
         self._store.close()
@@ -111,7 +133,137 @@ class SpinHttpApp:
         if upper_method == "POST" and path == "/api/v1/spin/policies/rollback":
             return self._handle_post_rollback(body_bytes)
 
+        if path == _SESSION_PREFIX or path.startswith(_SESSION_PREFIX + "/"):
+            return self._dispatch_box_session(upper_method, path, body_bytes)
+
         return 404, {"error": "not_found", "method": upper_method, "path": path}
+
+    def _dispatch_box_session(
+        self, method: str, path: str, body_bytes: bytes
+    ) -> tuple[int, dict[str, Any]]:
+        remainder = path[len(_SESSION_PREFIX) :].strip("/")
+        parts = [p for p in remainder.split("/") if p]
+        try:
+            if method == "POST" and not parts:
+                return self._handle_open_box_session(body_bytes)
+            if method == "GET" and not parts:
+                return 200, {
+                    "sessions": [s.snapshot() for s in self.segments.list_sessions()]
+                }
+
+            if len(parts) >= 1:
+                session_id = parts[0]
+                action = parts[1] if len(parts) >= 2 else ""
+                if method == "GET" and not action:
+                    return 200, {"session": self.segments.get_session(session_id).snapshot()}
+                if method == "GET" and action == "alerts" and len(parts) == 2:
+                    return 200, {
+                        "alerts": [
+                            a.to_dict() for a in self.segments.alert_records(session_id)
+                        ]
+                    }
+                if method == "POST" and action == "segments" and len(parts) == 2:
+                    return self._handle_submit_segment(session_id, body_bytes)
+                if method == "POST" and action == "watermark" and len(parts) == 2:
+                    return self._handle_advance_watermark(session_id, body_bytes)
+                if method == "POST" and action == "evaluate-alert" and len(parts) == 2:
+                    return self._handle_evaluate_alert(session_id, body_bytes)
+                if method == "POST" and action == "complete" and len(parts) == 2:
+                    return self._handle_complete_session(session_id, body_bytes)
+
+            return 404, {"error": "not_found", "method": method, "path": path}
+        except SegmentSessionNotFoundError as exc:
+            return 404, {"error": "session_not_found", "detail": str(exc)}
+        except SegmentIncompleteError as exc:
+            return 409, {
+                "error": "segment_incomplete",
+                "detail": str(exc),
+                "missing_segment_seqs": list(exc.missing_segment_seqs),
+            }
+        except (SegmentVersionVoidedError, SegmentConflictError) as exc:
+            return 409, {"error": "segment_conflict", "detail": str(exc)}
+        except SegmentReplayError as exc:
+            return 400, {"error": "segment_validation_error", "detail": str(exc)}
+        except (IntakeValidationError, TypeError, ValueError) as exc:
+            return 400, {"error": "validation_error", "detail": str(exc)}
+        except (
+            IdempotencyConflictError,
+            StaleBatchFrozenError,
+            RuleVersionMismatchError,
+            ReductionVersionConflictError,
+            ClogGateVersionError,
+            ReconciliationMismatchError,
+        ) as exc:
+            return 409, {"error": "conflict", "detail": str(exc)}
+
+    def _handle_open_box_session(self, body_bytes: bytes) -> tuple[int, dict[str, Any]]:
+        payload = self._parse_json_body(body_bytes)
+        box_batch_id = str(payload.get("box_batch_id", "")).strip()
+        idempotency_key = str(payload.get("idempotency_key", "")).strip()
+        if not box_batch_id or not idempotency_key:
+            return 400, {
+                "error": "validation_error",
+                "detail": "box_batch_id and idempotency_key are required",
+            }
+        session = self.segments.open_session(
+            session_id=payload.get("session_id"),
+            box_batch_id=box_batch_id,
+            idempotency_key=idempotency_key,
+            policy=payload.get("policy"),
+            expected_segment_count=payload.get("expected_segment_count"),
+            expected_reading_count=payload.get("expected_reading_count"),
+            expected_segment_ids=payload.get("expected_segment_ids"),
+            expected_channels=payload.get("expected_channels"),
+            rule_version=payload.get("rule_version"),
+            micro_batch_size=int(payload.get("micro_batch_size", 8)),
+            watermark_epoch=payload.get("watermark_epoch"),
+        )
+        return 201, {"session": session.snapshot(), "policy": session.policy.to_dict()}
+
+    def _handle_submit_segment(
+        self, session_id: str, body_bytes: bytes
+    ) -> tuple[int, dict[str, Any]]:
+        payload = self._parse_json_body(body_bytes)
+        ack = self.segments.submit_segment(session_id, payload)
+        return 200, {"ack": ack.to_dict()}
+
+    def _handle_advance_watermark(
+        self, session_id: str, body_bytes: bytes
+    ) -> tuple[int, dict[str, Any]]:
+        payload = self._parse_json_body(body_bytes)
+        if "watermark_epoch" not in payload:
+            return 400, {"error": "validation_error", "detail": "watermark_epoch is required"}
+        future_held = self.segments.advance_watermark(
+            session_id, int(payload["watermark_epoch"])
+        )
+        return 200, {"session_id": session_id, "future_held_count": future_held}
+
+    def _handle_evaluate_alert(
+        self, session_id: str, body_bytes: bytes
+    ) -> tuple[int, dict[str, Any]]:
+        payload = self._parse_json_body(body_bytes)
+        now_epoch = payload.get("now_epoch")
+        result = self.segments.evaluate_alert(
+            session_id,
+            now_epoch=None if now_epoch is None else int(now_epoch),
+            policy=payload.get("policy"),
+        )
+        return 200, result.to_dict()
+
+    def _handle_complete_session(
+        self, session_id: str, body_bytes: bytes
+    ) -> tuple[int, dict[str, Any]]:
+        payload = self._parse_json_body(body_bytes)
+        already_settled = self.segments.get_session(session_id).settlement is not None
+        watermark = payload.get("watermark_epoch")
+        settlement = self.segments.complete_session(
+            session_id,
+            watermark_epoch=None if watermark is None else int(watermark),
+            force=bool(payload.get("force", False)),
+            idempotency_key=payload.get("idempotency_key"),
+        )
+        status_code = 200 if already_settled or settlement.report.replayed else 201
+        return status_code, settlement.to_dict()
 
     def _handle_post_batch(self, body_bytes: bytes) -> tuple[int, dict[str, Any]]:
         try:

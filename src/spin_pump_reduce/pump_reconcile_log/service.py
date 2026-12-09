@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from decimal import Decimal, ROUND_HALF_EVEN, localcontext
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 from spin_pump_reduce.denier_grad_sched.service import DenierGradScheduler
 from spin_pump_reduce.melt_scale_guard.contracts import GuardedPumpSample
@@ -24,6 +24,14 @@ from spin_pump_reduce.spin_version_store.contracts import (
 from spin_pump_reduce.spin_version_store.service import SpinVersionStore
 from spin_pump_reduce.spinneret_intake.contracts import PumpProbeReading
 from spin_pump_reduce.spinneret_intake.service import SpinneretIntakeService
+
+if TYPE_CHECKING:
+    from spin_pump_reduce.segment_replay.contracts import (
+        PublicationPolicy,
+        SegmentDelivery,
+        SegmentSettlement,
+    )
+    from spin_pump_reduce.segment_replay.service import SegmentReplayCoordinator
 
 _ZERO = Decimal("0")
 _QUANT_15 = Decimal("0.000000000000001")
@@ -48,6 +56,7 @@ class PumpReconcileService:
         self._sched = DenierGradScheduler(version_store=version_store)
         self._sched.restore_checkpoint_state(init_weights_json, init_step)
         self._gate = PackClogGate(version_store=version_store)
+        self._segment_coordinator: SegmentReplayCoordinator | None = None
 
     @property
     def store(self) -> SpinVersionStore:
@@ -56,6 +65,44 @@ class PumpReconcileService:
     @property
     def scheduler(self) -> DenierGradScheduler:
         return self._sched
+
+    def segment_coordinator(
+        self, policy: PublicationPolicy | dict[str, Any] | None = None
+    ) -> SegmentReplayCoordinator:
+        """Return the process-wide segmented-session coordinator for this service.
+
+        The coordinator is created lazily so the core batch path stays independent
+        of the optional segmented-replay subsystem. ``policy`` is only used when the
+        coordinator is first constructed; individual sessions may carry their own
+        :class:`~spin_pump_reduce.segment_replay.contracts.PublicationPolicy`.
+        """
+        if self._segment_coordinator is None:
+            from spin_pump_reduce.segment_replay.service import SegmentReplayCoordinator
+
+            self._segment_coordinator = SegmentReplayCoordinator(self, policy=policy)
+        return self._segment_coordinator
+
+    def open_box_session(self, **kwargs: Any) -> Any:
+        """Open a segmented whole-box continuation session (see coordinator)."""
+        return self.segment_coordinator().open_session(**kwargs)
+
+    def submit_box_segment(self, session_id: str, delivery: SegmentDelivery | dict[str, Any]) -> Any:
+        """Submit one fault-prone segment to a segmented box session."""
+        return self.segment_coordinator().submit_segment(session_id, delivery)
+
+    def preview_box_alert(self, session_id: str, **kwargs: Any) -> Any:
+        """Evaluate the coverage-aware publication timing for a box session."""
+        return self.segment_coordinator().preview_publication(session_id, **kwargs)
+
+    def evaluate_box_alert(self, session_id: str, **kwargs: Any) -> Any:
+        """Evaluate and possibly emit the box alert publication decision."""
+        return self.segment_coordinator().evaluate_alert(session_id, **kwargs)
+
+    def complete_box_session(
+        self, session_id: str, **kwargs: Any
+    ) -> SegmentSettlement:
+        """Settle a segmented box session through the direct reconciliation path."""
+        return self.segment_coordinator().complete_session(session_id, **kwargs)
 
     def compute_parity(
         self,
@@ -264,6 +311,10 @@ class PumpReconcileService:
     ) -> RollbackReceipt:
         receipt = self._store.rollback_to_version(target_version, expected_current_version, reason=reason)
         self._sched.restore_checkpoint_state(receipt.restored_weights_json, receipt.restored_step_index)
+        if self._segment_coordinator is not None:
+            # Old-version in-flight segmented sessions are voided atomically with the
+            # rollback so stale segments can never be booked after the revert.
+            self._segment_coordinator.handle_rollback(receipt)
         return receipt
 
     def get_state_summary(self) -> dict[str, Any]:
